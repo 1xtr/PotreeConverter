@@ -10,6 +10,7 @@
 #include "PotreeConverter.h"
 #include "DbgWriter.h"
 #include "brotli/encode.h"
+#include "brotli/decode.h"
 #include "HierarchyBuilder.h"
 
 using std::unique_lock;
@@ -50,8 +51,7 @@ namespace indexer{
 		return mask;
 	}
 
-	shared_ptr<Chunks> getChunks(string pathIn) {
-		string chunkDirectory = pathIn + "/chunks";
+	shared_ptr<Chunks> getChunks(string chunkDirectory) {
 
 		string metadataText = readTextFile(chunkDirectory + "/metadata.json");
 		json js = json::parse(metadataText);
@@ -141,6 +141,7 @@ namespace indexer{
 		auto toID = [](string filename) -> string {
 			string strID = stringReplace(filename, "chunk_", "");
 			strID = stringReplace(strID, ".bin", "");
+			strID = stringReplace(strID, ".br", "");
 
 			return strID;
 		};
@@ -150,7 +151,8 @@ namespace indexer{
 			string filename = entry.path().filename().string();
 			string chunkID = toID(filename);
 
-			if (!iEndsWith(filename, ".bin")) {
+			// ".bin" = uncompressed chunk, ".br" = brotli-compressed chunk (--compress-chunks)
+			if (!iEndsWith(filename, ".bin") && !iEndsWith(filename, ".br")) {
 				continue;
 			}
 
@@ -1578,7 +1580,7 @@ void Writer::closeAndWait() {
 
 
 
-void doIndexing(string targetDir, State& state, Options& options, Sampler& sampler) {
+void doIndexing(string targetDir, string chunkDir, State& state, Options& options, Sampler& sampler) {
 
 	cout << endl;
 	cout << "=======================================" << endl;
@@ -1593,7 +1595,7 @@ void doIndexing(string targetDir, State& state, Options& options, Sampler& sampl
 	state.bytesProcessed = 0;
 	state.duration = 0;
 
-	auto chunks = getChunks(targetDir);
+	auto chunks = getChunks(chunkDir);
 	auto attributes = chunks->attributes;
 
 	Indexer indexer(targetDir);
@@ -1656,7 +1658,58 @@ void doIndexing(string targetDir, State& state, Options& options, Sampler& sampl
 		logger::INFO(msg.str());
 
 		indexer.bytesInMemory += filesize;
-		auto pointBuffer = readBinaryFile(chunk->file);
+
+		shared_ptr<Buffer> pointBuffer = nullptr;
+		if (iEndsWith(chunk->file, ".bin")) {
+			pointBuffer = readBinaryFile(chunk->file);
+		} else if (iEndsWith(chunk->file, ".br")) {
+			// brotli-compressed chunk (--compress-chunks): a sequence of batches,
+			// each prefixed with [uint64 uncompressedSize][uint64 compressedSize].
+			shared_ptr<Buffer> compressed = readBinaryFile(chunk->file);
+
+			// first pass: sum up the uncompressed size of all batches
+			uint64_t uncompressedSize = 0;
+			uint64_t offset = 0;
+			while (offset < compressed->size) {
+				uint64_t uncompressedBatchSize = compressed->get<uint64_t>(offset + 0);
+				uint64_t compressedBatchSize = compressed->get<uint64_t>(offset + 8);
+
+				offset += 16 + compressedBatchSize;
+				uncompressedSize += uncompressedBatchSize;
+			}
+
+			pointBuffer = make_shared<Buffer>(uncompressedSize);
+
+			// second pass: decompress each batch into the output buffer
+			uint64_t offset_in = 0;
+			uint64_t offset_out = 0;
+			while (offset_in < compressed->size) {
+				uint64_t uncompressedBatchSize = compressed->get<uint64_t>(offset_in + 0);
+				uint64_t compressedBatchSize = compressed->get<uint64_t>(offset_in + 8);
+
+				size_t encoded_size = compressedBatchSize;
+				const uint8_t* encoded_buffer = compressed->data_u8 + offset_in + 16;
+				size_t actualDecodedSize = uncompressedBatchSize; // in: capacity, out: bytes written
+				uint8_t* decoded_buffer = pointBuffer->data_u8 + offset_out;
+
+				auto result = BrotliDecoderDecompress(encoded_size, encoded_buffer, &actualDecodedSize, decoded_buffer);
+
+				if (result != BROTLI_DECODER_RESULT_SUCCESS) {
+					logger::ERROR("failed to brotli-decompress chunk " + chunk->file);
+					exit(54256);
+				} else if (uncompressedBatchSize != actualDecodedSize) {
+					logger::ERROR("brotli chunk size mismatch in " + chunk->file + ": expected "
+						+ formatNumber(double(uncompressedBatchSize)) + ", got " + formatNumber(double(actualDecodedSize)));
+					exit(7345);
+				}
+
+				offset_in += 16 + compressedBatchSize;
+				offset_out += uncompressedBatchSize;
+			}
+		} else {
+			logger::ERROR("tried loading chunk with unhandled extension: " + chunk->file);
+			exit(5234);
+		}
 
 		auto tStartChunking = now();
 
@@ -1777,10 +1830,10 @@ void doIndexing(string targetDir, State& state, Options& options, Sampler& sampl
 
 		// delete chunk directory
 		if (!options.keepChunks) {
-			string chunksMetadataPath = targetDir + "/chunks/metadata.json";
+			string chunksMetadataPath = chunkDir + "/metadata.json";
 
 			fs::remove(chunksMetadataPath);
-			fs::remove(targetDir + "/chunks");
+			fs::remove(chunkDir);
 		}
 
 		// delete chunk roots data

@@ -160,6 +160,7 @@ struct Options {
 	vector<string> source;
 	string encoding = "DEFAULT"; // "BROTLI", "UNCOMPRESSED"
 	string outdir = "";
+	string chunkDir = ""; // if empty, defaults to "<outdir>/chunks"
 	string name = "";
 	string method = "";
 	string chunkMethod = "";
@@ -171,6 +172,7 @@ struct Options {
 	string projection = "";
 
 	bool keepChunks = false;
+	bool compressChunks = false;
 	bool noChunking = false;
 	bool noIndexing = false;
 

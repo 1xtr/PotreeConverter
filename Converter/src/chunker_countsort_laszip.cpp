@@ -21,6 +21,7 @@
 #include "LasLoader/LasLoader.h"
 #include "PotreeConverter.h"
 #include "logger.h"
+#include "brotli/encode.h"
 
 using json = nlohmann::json;
 
@@ -360,7 +361,7 @@ namespace chunker_countsort_laszip {
 		return std::move(grid);
 	}
 
-	void addBuckets(string targetDir, vector<shared_ptr<Buffer>>& newBuckets) {
+	void addBuckets(string chunkDir, vector<shared_ptr<Buffer>>& newBuckets, bool compressChunks) {
 
 		for(int nodeIndex = 0; nodeIndex < nodes.size(); nodeIndex++){
 
@@ -369,10 +370,58 @@ namespace chunker_countsort_laszip {
 			}
 
 			auto& node = nodes[nodeIndex];
-			string path = targetDir + "/chunks/" + node.id + ".bin";
 			auto buffer = newBuckets[nodeIndex];
 
-			writer->write(path, buffer);
+			if (!compressChunks) {
+				string path = chunkDir + "/" + node.id + ".bin";
+
+				writer->write(path, buffer);
+			} else {
+				string path = chunkDir + "/" + node.id + ".br";
+
+				int quality = 5;
+				int lgwin = BROTLI_DEFAULT_WINDOW;
+				auto mode = BROTLI_DEFAULT_MODE;
+				uint8_t* input_buffer = buffer->data_u8;
+				size_t input_size = buffer->size;
+
+				size_t encoded_size = size_t(input_size * 1.5) + 1'000;
+				shared_ptr<Buffer> outputBuffer = make_shared<Buffer>(encoded_size);
+				uint8_t* encoded_buffer = outputBuffer->data_u8;
+
+				BROTLI_BOOL success = BROTLI_FALSE;
+
+				for (int i = 0; i < 5; i++) {
+					success = BrotliEncoderCompress(quality, lgwin, mode, input_size, input_buffer, &encoded_size, encoded_buffer);
+
+					if (success == BROTLI_TRUE) {
+						break;
+					} else {
+						encoded_size = size_t((encoded_size + 1024) * 1.5);
+						outputBuffer = make_shared<Buffer>(encoded_size);
+						encoded_buffer = outputBuffer->data_u8;
+
+						logger::WARN("reserved encoded_buffer size was too small. Trying again with size " + formatNumber(encoded_size) + ".");
+					}
+				}
+
+				if (success == BROTLI_FALSE) {
+					logger::ERROR("failed to brotli-compress chunk " + node.id + ". aborting conversion.");
+					exit(123);
+				}
+
+				// Prefix each compressed batch with its uncompressed and compressed
+				// size (uint64 each) so the indexer knows how much memory to allocate
+				// when decompressing.
+				uint64_t uncompressedSize = buffer->size;
+				uint64_t compressedSize = encoded_size;
+				shared_ptr<Buffer> out = make_shared<Buffer>(16 + encoded_size);
+				memcpy(out->data_u8 +  0, &uncompressedSize, 8);
+				memcpy(out->data_u8 +  8, &compressedSize, 8);
+				memcpy(out->data_u8 + 16, encoded_buffer, encoded_size);
+
+				writer->write(path, out);
+			}
 
 		}
 	}
@@ -670,7 +719,7 @@ namespace chunker_countsort_laszip {
 
 	}
 
-	void distributePoints(vector<Source> sources, Vector3 min, Vector3 max, string targetDir, NodeLUT& lut, State& state, Attributes& outputAttributes, Monitor* monitor) {
+	void distributePoints(Options& options, vector<Source> sources, Vector3 min, Vector3 max, string chunkDir, NodeLUT& lut, State& state, Attributes& outputAttributes, Monitor* monitor) {
 
 		cout << endl;
 		cout << "=======================================" << endl;
@@ -706,7 +755,7 @@ namespace chunker_countsort_laszip {
 
 		printElapsedTime("distributePoints1", tStart);
 
-		auto processor = [&mtx_push_point, &counters, targetDir, &state, tStart, &outputAttributes](shared_ptr<Task> task) {
+		auto processor = [&options, &mtx_push_point, &counters, chunkDir, &state, tStart, &outputAttributes](shared_ptr<Task> task) {
 
 			auto path = task->path;
 			auto batchSize = task->batchSize;
@@ -921,7 +970,7 @@ namespace chunker_countsort_laszip {
 			state.duration = now() - tStart;
 
 			auto tAddBuckets = now();
-			addBuckets(targetDir, buckets);
+			addBuckets(chunkDir, buckets, options.compressChunks);
 
 			// merge attribute metadata of this batch into global attribute metadata
 			for (int i = 0; i < outputAttributesCopy.list.size(); i++) {
@@ -1216,7 +1265,7 @@ namespace chunker_countsort_laszip {
 		return {gridSize, lut};
 	}
 
-	void doChunking(vector<Source> sources, string targetDir, Vector3 min, Vector3 max, State& state, Attributes outputAttributes, Monitor* monitor) {
+	void doChunking(Options& options, vector<Source> sources, string chunkDir, Vector3 min, Vector3 max, State& state, Attributes outputAttributes, Monitor* monitor) {
 
 		auto tStart = now();
 
@@ -1235,10 +1284,9 @@ namespace chunker_countsort_laszip {
 		state.currentPass = 1;
 
 		{ // prepare/clean target directories
-			string dir = targetDir + "/chunks";
-			fs::create_directories(dir);
+			fs::create_directories(chunkDir);
 
-			for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+			for (const auto& entry : std::filesystem::directory_iterator(chunkDir)) {
 				std::filesystem::remove(entry);
 			}
 		}
@@ -1252,16 +1300,16 @@ namespace chunker_countsort_laszip {
 			auto lut = createLUT(grid, gridSize);
 
 			state.currentPass = 2;
-			distributePoints(sources, min, max, targetDir, lut, state, outputAttributes, monitor);
+			distributePoints(options, sources, min, max, chunkDir, lut, state, outputAttributes, monitor);
 
 			{
 				double duration = now() - tStartDistribute;
 				state.values["duration(chunking-distribute)"] = formatNumber(duration, 3);
 			}
 		}
-		
 
-		string metadataPath = targetDir + "/chunks/metadata.json";
+
+		string metadataPath = chunkDir + "/metadata.json";
 		double cubeSize = (max - min).max();
 		Vector3 size = { cubeSize, cubeSize, cubeSize };
 		max = min + cubeSize;
