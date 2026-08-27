@@ -15,8 +15,10 @@ uncompressed and compressed size (two `uint64`s). The indexer detects
 indexes them exactly as before. Brotli is lossless, so the produced
 octree is unchanged.
 
-Goal: lower the peak temporary disk footprint of a conversion. Cost:
-extra CPU in the chunking phase.
+Goal: lower the peak temporary **disk** footprint of a conversion.
+Cost: extra CPU in the chunking phase. RAM is unaffected — the indexer
+allocates the same full point buffer per chunk whether it reads a `.bin`
+or decompresses a `.br`.
 
 ## Test environment
 
@@ -27,72 +29,85 @@ extra CPU in the chunking phase.
 | Storage | local NVMe SSD |
 | Encoding | `--encoding BROTLI` (octree output) in every run |
 | Binary | `build-win-msvc/PotreeConverter.exe` at commit `1464752` |
+| Sampling / chunk method | poisson / LASZIP |
 
-## Input
+## Datasets
 
-| | |
-|---|---|
-| File | `viscan-processing-BDCB589B-3D49-49B6-BF63-9F015EE8AA7B.laz` |
-| Size on disk | 14,420,746 bytes (13.75 MiB) |
-| Points | 1,488,170 |
-| Input files | 1 |
-| Output attributes | position, intensity, return number, number of returns, classification, scan angle rank, user data, point source id, gps-time, rgb (10 attributes) |
-| Sampling | poisson |
-| Chunk method | LASZIP |
+| Tag | File | Size on disk | Points |
+|---|---|--:|--:|
+| `small` | `viscan-processing-…AA7B.laz` | 14,420,746 B (13.75 MiB) | 1,488,170 |
+| `las830` | `point_cloud.las` | 830,053,688 B (791.6 MiB) | 24,413,312 |
+| `laz535` | `viscan-processing-…49D5.laz` | 535,015,024 B (510.2 MiB) | 60,091,350 |
 
-## Intermediate chunk size
+## Intermediate chunk-directory size
 
 Measured by stopping after the chunking phase (`--no-indexing --keep-chunks`)
-and summing the chunk directory.
+and summing the chunk directory. This is the quantity `--compress-chunks`
+is meant to reduce.
 
-| Mode | Chunk dir size | Files | Δ vs uncompressed |
-|---|--:|--:|--:|
-| default (`.bin`) | 40,190,660 B (38.33 MiB) | 44 | — |
-| `--compress-chunks` (`.br`) | 17,599,838 B (16.78 MiB) | 44 | **−56.2 %** |
+| Dataset | default (`.bin`) | `--compress-chunks` (`.br`) | Reduction | Factor |
+|---|--:|--:|--:|--:|
+| `small`  |    40,190,660 B |    17,599,838 B | −56.2 % | 2.28× |
+| `las830` |   854,476,410 B |   210,391,839 B | **−75.4 %** | **4.06×** |
+| `laz535` | 1,622,476,521 B |   622,753,509 B | −61.6 % | 2.61× |
 
-Compressed chunks are **2.28× smaller**; compression ratio 0.438.
+Chunk file count is identical in both modes (44 / 61 / 56). The
+`metadata.json` written into the chunk directory is identical in both
+modes (it is never compressed).
 
 ## Timing
 
-Wall-clock, 3 runs each, `--chunk-dir` pointed at a fresh directory per run.
+Wall-clock. `small` is the mean of 3 runs; `las830` / `laz535` are a
+single run each (per-run variance on `small` was ≤0.03 s).
 
-| Scenario | Run 1 | Run 2 | Run 3 | Mean | Δ |
-|---|--:|--:|--:|--:|--:|
-| Full conversion, default | 2.05 s | 2.04 s | 2.07 s | **2.05 s** | — |
-| Full conversion, `--compress-chunks` | 3.06 s | 3.07 s | 3.07 s | **3.07 s** | **+1.0 s (+49 %)** |
-| Chunk phase only, default | 1.05 s | 1.06 s | 1.05 s | **1.05 s** | — |
-| Chunk phase only, `--compress-chunks` | 2.06 s | 2.06 s | 2.06 s | **2.06 s** | **+1.0 s (+96 %)** |
+| Dataset | full, default | full, `--compress-chunks` | Δ full | chunk phase, default | chunk phase, `--compress-chunks` | Δ chunk |
+|---|--:|--:|--:|--:|--:|--:|
+| `small`  |  2.05 s |  3.07 s | +1.0 s (+49 %) | 1.05 s | 2.06 s | +1.0 s |
+| `las830` |  6.1 s  |  9.1 s  | +3.0 s (+49 %) | 1.0 s  | 4.1 s  | +3.1 s |
+| `laz535` | 15.2 s  | 19.2 s  | +4.0 s (+26 %) | 4.1 s  | 7.1 s  | +3.0 s |
 
-The whole overhead lands in the chunking phase (chunk-phase Δ ≈ full-run Δ);
-the added decompression work in the indexing phase is not measurable on
-this dataset. On this small, fully cached input the relative cost is high;
-on large datasets where the chunk directory does not fit in RAM/page cache
-the disk-space saving is the point and the relative CPU cost shrinks.
+The entire overhead lands in the chunking phase (Δ chunk ≈ Δ full); the
+added decompression work during indexing is not measurable. Absolute
+cost scales with the amount of chunk data written (~3–4 s here); relative
+cost falls as the indexing phase grows.
 
 ## Output equivalence (correctness)
 
 Full conversions compared, default vs `--compress-chunks`:
 
-| Artifact | default | `--compress-chunks` | Equal |
-|---|--:|--:|:--:|
-| `metadata.json` | 3,456 B | 3,456 B | **yes, byte-identical** |
-| `octree.bin` | 10,887,478 B | 10,887,478 B | yes (size; bytes differ only by the usual multi-threaded sampling non-determinism, same as two default runs) |
-| `hierarchy.bin` | 15,576 B | 15,576 B | yes (size) |
-| Point count | 1,488,170 | 1,488,170 | **yes** |
+| Dataset | `metadata.json` | `hierarchy.bin` | `octree.bin` | Point count |
+|---|:--:|--:|--:|:--:|
+| `small`  | **byte-identical** |  15,576 B (=) |  10,887,478 B  vs  10,887,478 B | 1,488,170 (=) |
+| `las830` | **byte-identical** | 211,200 B (=) | 135,437,833 B  vs  135,437,814 B (Δ 19 B) | 24,413,312 (=) |
+| `laz535` | **byte-identical** | 586,674 B (=) | 282,748,819 B  vs  282,748,663 B (Δ 156 B) | 60,091,350 (=) |
+
+`octree.bin` byte content (and therefore its exact BROTLI-compressed
+size) is **non-deterministic regardless of this option**, because
+multi-threaded poisson sampling decides differently which point wins a
+sample slot when distances tie. Reference: three back-to-back *default*
+runs of `las830` produced `octree.bin` sizes 135,437,843 / 135,437,835 /
+135,437,897 B — a 62 B spread. The `--compress-chunks` result
+(135,437,833 B) sits inside that band. `hierarchy.bin` size, point count
+and `metadata.json` are stable across all runs and modes.
 
 Other checks:
 
-- `metadata.json` written into the chunk directory is identical in both
-  modes (it is never compressed).
-- Temporary chunk directory is deleted after a normal run in both modes.
-- The indexer's brotli size-consistency guards (`exit(7345)` on a
-  size mismatch, `exit(54256)` on a decode failure) were never triggered.
+- Temporary chunk directory is deleted after a normal run in both modes
+  (all datasets).
+- The indexer's brotli guards (`exit(7345)` on a size mismatch,
+  `exit(54256)` on a decode failure) were never triggered.
 - `--compress-chunks` appears in `--help`.
+- Peak process RAM during indexing was the same with and without the
+  option (e.g. `laz535`: 3.4 GB both ways).
 
 ## Conclusion
 
-The port is functionally correct: `--compress-chunks` cuts peak temporary
-chunk disk usage by ~56 % on this dataset and produces an octree
-equivalent to the default path, at a cost of roughly +1 s of chunk-phase
-CPU here. Recommended for conversions that are constrained by temporary
-disk space rather than CPU time.
+The port is functionally correct across all three datasets: the output
+octree is equivalent to the default path (identical `metadata.json`,
+identical hierarchy and point count, `octree.bin` within normal run-to-run
+noise).
+
+`--compress-chunks` shrinks the intermediate chunk directory by **56–75 %**
+(2.3–4.1×), with the benefit growing on larger inputs, in exchange for a
+few seconds of extra chunking-phase CPU and no extra RAM. Use it when a
+conversion is bounded by temporary disk space rather than wall-clock time.
