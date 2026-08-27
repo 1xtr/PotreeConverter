@@ -29,6 +29,7 @@ Options parseArguments(int argc, char** argv) {
 	args.addArgument("method,m", "Point sampling method \"poisson\", \"poisson_average\", \"random\"");
 	args.addArgument("chunkMethod", "Chunking method");
 	args.addArgument("keep-chunks", "Skip deleting temporary chunks during conversion");
+	args.addArgument("compress-chunks", "Brotli-compress temporary chunks to reduce peak disk usage");
 	args.addArgument("no-chunking", "Disable chunking phase");
 	args.addArgument("no-indexing", "Disable indexing phase");
 	args.addArgument("attributes", "Attributes in output file");
@@ -122,6 +123,7 @@ Options parseArguments(int argc, char** argv) {
 	string projection = args.get("projection").as<string>();
 
 	bool keepChunks = args.has("keep-chunks");
+	bool compressChunks = args.has("compress-chunks");
 	bool noChunking = args.has("no-chunking");
 	bool noIndexing = args.has("no-indexing");
 
@@ -140,6 +142,7 @@ Options parseArguments(int argc, char** argv) {
 	options.projection = projection;
 
 	options.keepChunks = keepChunks;
+	options.compressChunks = compressChunks;
 	options.noChunking = noChunking;
 	options.noIndexing = noIndexing;
 
@@ -358,7 +361,7 @@ void chunking(Options& options, vector<Source>& sources, string chunkDir, Stats&
 
 	if (options.chunkMethod == "LASZIP") {
 
-		chunker_countsort_laszip::doChunking(sources, chunkDir, stats.min, stats.max, state, outputAttributes, monitor);
+		chunker_countsort_laszip::doChunking(options, sources, chunkDir, stats.min, stats.max, state, outputAttributes, monitor);
 
 	} else if (options.chunkMethod == "LAS_CUSTOM") {
 

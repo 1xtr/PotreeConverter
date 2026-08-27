@@ -172,6 +172,7 @@ struct Options {
 	string projection = "";
 
 	bool keepChunks = false;
+	bool compressChunks = false;
 	bool noChunking = false;
 	bool noIndexing = false;
 

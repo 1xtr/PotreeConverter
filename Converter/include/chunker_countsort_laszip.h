@@ -13,9 +13,10 @@ using std::vector;
 
 class Source;
 class State;
+struct Options;
 
 namespace chunker_countsort_laszip {
 
-	void doChunking(vector<Source> sources, string chunkDir, Vector3 min, Vector3 max, State& state, Attributes outputAttributes, Monitor* monitor);
+	void doChunking(Options& options, vector<Source> sources, string chunkDir, Vector3 min, Vector3 max, State& state, Attributes outputAttributes, Monitor* monitor);
 
 }
