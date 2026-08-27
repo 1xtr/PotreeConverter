@@ -6,6 +6,8 @@ Converter.vcxproj.user
 nocommit
 build
 build-*/
+cmake-build-*/
 dist/
 dist-*/
 *.laz
+*.las
